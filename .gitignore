@@ -2,6 +2,8 @@
 .build/
 .build-*/
 build/
+build-*/
+*.zip
 *.xcodeproj
 .devhome/
 dist/
@@ -23,3 +25,5 @@ re/raw/**
 !re/raw/*/*.sh
 !re/raw/*/*.md
 !re/raw/*/*.json
+tools/focusprobe/focusprobe
+tools/focusprobe/results-*.json
