@@ -26,6 +26,12 @@ public actor WindowStream {
 
     struct PixelFrame: @unchecked Sendable {
         let buffer: CVPixelBuffer
+        let capturedUptimeNs: UInt64
+
+        init(buffer: CVPixelBuffer, capturedUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+            self.buffer = buffer
+            self.capturedUptimeNs = capturedUptimeNs
+        }
     }
 
     /// Owns the stream and its output object so both stay alive together.
@@ -44,30 +50,74 @@ public actor WindowStream {
     }
 
     private struct Session {
-        let box: StreamBox
-        var latest: CVPixelBuffer?
+        let box: StreamBox?
+        var latest: PixelFrame?
         var lastUsed: Date
     }
 
     private var sessions: [UInt32: Session] = [:]
     private var starting: Set<UInt32> = []
     private var labels: [UInt32: String] = [:]
+    private var globalDirtyUptimeNs: UInt64 = 0
+    private var windowDirtyUptimeNs: [UInt32: UInt64] = [:]
     private var cleanupTask: Task<Void, Never>?
     private let idleTimeout: TimeInterval = 20
+    private let stalePollTimeoutNs: UInt64
+
+    public init(stalePollTimeoutNs: UInt64 = 600_000_000) {
+        self.stalePollTimeoutNs = stalePollTimeoutNs
+    }
 
     /// Associates a human-readable app label with a window for the preview UI.
     public func setLabel(_ app: String, windowID: UInt32) {
         labels[windowID] = app
     }
 
+    /// Marks cached stream frames older than or equal to `dirtyUptimeNs` stale after mutating actions.
+    public func markDirty(windowID: UInt32? = nil, at dirtyUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        if let windowID {
+            windowDirtyUptimeNs[windowID] = max(windowDirtyUptimeNs[windowID] ?? 0, dirtyUptimeNs)
+        } else {
+            globalDirtyUptimeNs = max(globalDirtyUptimeNs, dirtyUptimeNs)
+        }
+    }
+
+    private func isFresh(_ frame: PixelFrame, for windowID: UInt32) -> Bool {
+        let watermark = max(globalDirtyUptimeNs, windowDirtyUptimeNs[windowID] ?? 0)
+        return watermark == 0 || frame.capturedUptimeNs > watermark
+    }
+
+    /// Test seam: installs or updates a synthetic session frame without starting SCStream.
+    func injectFrameForTesting(windowID: UInt32, frame: PixelFrame) {
+        if var existing = sessions[windowID] {
+            existing.latest = frame
+            sessions[windowID] = existing
+        } else {
+            sessions[windowID] = Session(box: nil, latest: frame, lastUsed: Date())
+        }
+    }
+
     /// Latest frame for a window, starting a stream if needed.
-    /// Returns nil when ScreenCaptureKit cannot share that window; callers then
-    /// fall back to `SCScreenshotManager`.
+    /// Returns nil when ScreenCaptureKit cannot share that window or when a dirty
+    /// stream produces no fresh frame within 0.6s; callers then fall back to `SCScreenshotManager`.
     public func image(windowID: UInt32, timeout: TimeInterval = 2.0) async -> CGImage? {
-        if let session = sessions[windowID], let buffer = session.latest {
-            sessions[windowID]?.lastUsed = Date()
-            scheduleCleanup()
-            return Self.makeImage(buffer)
+        if let session = sessions[windowID], let frame = session.latest {
+            if isFresh(frame, for: windowID) {
+                sessions[windowID]?.lastUsed = Date()
+                scheduleCleanup()
+                return Self.makeImage(frame.buffer)
+            }
+            let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ stalePollTimeoutNs
+            while DispatchTime.now().uptimeNanoseconds < deadlineNs {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                if let updated = sessions[windowID]?.latest, isFresh(updated, for: windowID) {
+                    sessions[windowID]?.lastUsed = Date()
+                    scheduleCleanup()
+                    return Self.makeImage(updated.buffer)
+                }
+            }
+            CUALogger(CUALog.engine).debug("window stream frame for \(windowID) still stale after \(Double(stalePollTimeoutNs) / 1_000_000_000)s; falling back")
+            return nil
         }
         if sessions[windowID] == nil, !starting.contains(windowID) {
             starting.insert(windowID)
@@ -85,15 +135,15 @@ public actor WindowStream {
                 return nil
             }
         }
-        // Poll for the first frame with a hard deadline; no continuations to leak.
+        // Poll for the first fresh frame with a hard deadline; no continuations to leak.
         let attempts = max(4, Int(timeout * 20))
         for _ in 0..<attempts {
-            if let buffer = sessions[windowID]?.latest {
+            if let frame = sessions[windowID]?.latest, isFresh(frame, for: windowID) {
                 sessions[windowID]?.lastUsed = Date()
                 scheduleCleanup()
-                return Self.makeImage(buffer)
+                return Self.makeImage(frame.buffer)
             }
-            try? await Task.sleep(for: .milliseconds(50))
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
         CUALogger(CUALog.engine).debug("window stream produced no frame for \(windowID) within \(timeout)s")
         return nil
@@ -102,16 +152,20 @@ public actor WindowStream {
     /// Explicit stop (service shutdown / tests).
     public func stopAll() async {
         for (_, session) in sessions {
-            try? await session.box.stream.stopCapture()
+            if let box = session.box {
+                try? await box.stream.stopCapture()
+            }
         }
         sessions.removeAll()
+        globalDirtyUptimeNs = 0
+        windowDirtyUptimeNs.removeAll()
         cleanupTask?.cancel()
         cleanupTask = nil
     }
 
     private func receive(windowID: UInt32, frame: PixelFrame) {
         guard var session = sessions[windowID] else { return }
-        session.latest = frame.buffer
+        session.latest = frame
         // Do NOT touch lastUsed here: streaming frames would keep the session
         // alive forever. The idle deadline is refreshed only by requests.
         sessions[windowID] = session
@@ -144,11 +198,13 @@ public actor WindowStream {
     private func scheduleCleanup() {
         cleanupTask?.cancel()
         cleanupTask = Task { [idleTimeout] in
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard !Task.isCancelled else { return }
             let now = Date()
             for (windowID, session) in self.sessions where now.timeIntervalSince(session.lastUsed) > idleTimeout {
-                try? await session.box.stream.stopCapture()
+                if let box = session.box {
+                    try? await box.stream.stopCapture()
+                }
                 self.sessions.removeValue(forKey: windowID)
                 CUALogger(CUALog.engine).info("capture stream stopped for window \(windowID)")
             }
@@ -182,7 +238,14 @@ public actor WindowStream {
         configuration.height = max(2, Int(window.frame.height * scale))
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: 2) // 2 fps
         configuration.showsCursor = false
-        configuration.capturesAudio = false
+        if #available(macOS 13.0, *) { configuration.capturesAudio = false }
+        if #available(macOS 14.0, *) {
+            configuration.ignoreShadowsSingleWindow = true
+            configuration.ignoreGlobalClipSingleWindow = true
+        }
+        if #available(macOS 14.2, *) {
+            configuration.includeChildWindows = false
+        }
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)

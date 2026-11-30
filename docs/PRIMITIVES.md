@@ -54,7 +54,50 @@ cua --activate click --app com.apple.TextEdit --x 300 --y 200 --coordinate-space
 - activate 是当前引擎共享策略，应串行使用；CLI 每次默认复位 false。
   显式前台操作不自动恢复原 App。证据可能含文本，按敏感数据处理。
 
-## 验证记录（2026-10-29）
+## AX 优先滚动
+
+```sh
+cua state --app com.apple.Notes --no-screenshot
+cua scroll --app com.apple.Notes --element 517 --direction down --pages 1 --strategy ax
+```
+
+`517` 仅示例，需使用当前正文元素索引。`--strategy auto|ax|events` 默认 auto：
+
+1. 从目标到窗口边界最多 32 层祖先，优先实际声明的方向动作（如 AXScrollDownByPage / AXScrollDown），每页调用一次。
+2. 再读祖先 AXVerticalScrollBar / AXHorizontalScrollBar 引用，仅对 AXScrollBar 的可读数值、明确 settable 的 AXValue 写入。
+   优先使用有效 AXMinValue / AXMaxValue，暂按每页范围的 10% 增减并夹紧；缺失/无效范围时保守假设 0…1、每页 0.1，evidence 明示近似。
+3. 再尝试滚动条声明的 AXIncrementPageButton / AXDecrementPageButton，之后 Increment/DecrementButton；按钮必须暴露 AXPress，每页一次，非 page 按钮的步长由 App 决定。
+4. 所有 AX 调用失败/不可用时 auto 回退原事件路径；ax 返回 unsupported、绝不发事件；events 绕过 AX。
+
+AX 分支不调用激活/焦点/鼠标/全局事件 API，即使设置 --activate 也如此；只有事件分支沿用原激活策略。
+path 为 `ax-scroll-action` / `ax-scrollbar-value` / `ax-scrollbar-button` / `pid-scroll` / `global-scroll`。
+AX 的 changed 只比较滚动条值与同一可见子元素的 frame 位移，无可比较观测则缺省；接受调用不证明滚动成功。
+任何一次 AX 调用已接受后不换路线重放（包含到边界、部分多页成功），已接受次数和末次 AX 错误写入 evidence。
+分数页不取整为离散动作/按钮，可用数值路径；超过 100 页不循环离散动作。pixels、raw delta、非正页数保留原事件语义（ax-only 返回 unsupported）。
+无 element 时只对目标 App 内坐标命中的元素尝试 AX，不会误操作遮挡它的前台应用；后台可靠定位推荐 element。
+CLI/RPC 支持 strategy；现有 MCP 工具 schema 未扩展，MCP 默认 auto。
+
+## AX 滚动验证记录（2026-10-29）
+
+`swift build` / `swift test` 均 exit 0；74 个测试：73 passed、1 原有 opt-in skipped、0 failed。
+新增 8 个 AX 纯逻辑/兼容性测试、1 个 CLI strategy 测试，原用例未减少。
+
+使用仓库 `.build/debug/cua` 与独立新服务/socket，未替换安装版。Notes 窗口 23692 在屏，
+已有笔记正文 index=67，滚动条 index=70。Chrome 已前台后执行 down / pages=1 / strategy=ax：
+
+- 命令 exit 0，accepted=true，changed=true，path=`ax-scrollbar-value`。
+- 声明的 AXScrollDownByPage 调用返回 -25205，随后可写 AXValue 路径成功；value **0.9 → 1**，独立 AX get 回读 1。
+- Notes 未声明有效 min/max，evidence 明示假设 0…1、每页 0.1。
+- 前后台观测均 Chrome (`com.google.Chrome`)，PID **1522**；独立 System Events 回读仍 Chrome。
+- 真实光标两次均 **(1720.5078125, -1083.890625)**，位移 **0 px**。
+
+准备阶段只改变 Notes 视图：原 iCloud 全部 51 笔记导致已有捕获器 2.5s 截断，
+改选快速备忘录并打开已有笔记；AXSelected 写返回 timeout 但后续只读确认已选中，未重试写入。
+先 AX up 将值 1 → 0.9，再进行上述 down 验证，未编辑笔记文本。
+无任何针对微信的 scroll/click/key。其他时刻桌面有外部用户活动，验证只对上述命令前后观测负责。
+实测仅验证可写数值分支与动作失败后的级联；动作成功、按钮成功、长正文视觉位移和 events 回退未进行桌面实测。
+
+## 既有原语验证记录（2026-10-29）
 
 执行 `swift build --scratch-path .build-primitives` 与 `swift test --scratch-path .build-primitives`，均 exit 0。
 最终全套 65 个测试：64 通过，1 个 opt-in live 默认跳过，0 失败（Service 18 / Engine 27 / Core 2 / Client 18）。

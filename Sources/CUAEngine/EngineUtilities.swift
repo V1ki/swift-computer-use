@@ -59,25 +59,38 @@ public enum AXFormat {
             return !copy.children.isEmpty || fields.contains(where: { $0.localizedCaseInsensitiveContains(query) }) ? copy : nil
         }
     }
+    static func isRenderable(_ node: CUAAccessibilityNode) -> Bool {
+        !node.states.contains("hidden") && !node.states.contains("invalid") && !node.role.isEmpty
+    }
+
+    static func quote(_ value: String, limit: Int = 80) -> String {
+        let clipped = String(value.prefix(limit)) + (value.count > limit ? "…" : "")
+        return "\"" + clipped
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r") + "\""
+    }
+
+    static func nodeBody(_ node: CUAAccessibilityNode) -> String {
+        let role = node.role.hasPrefix("AX") ? String(node.role.dropFirst(2)) : node.role
+        var line = "\(role.prefix(1).lowercased() + role.dropFirst())"
+        if let subrole = node.subrole { line += " subrole=" + quote(subrole) }
+        if let identifier = node.identifier { line += " identifier=" + quote(identifier) }
+        if let title = node.title, !title.isEmpty { line += " " + quote(title) }
+        if let value = node.value, !value.isEmpty { line += " value=" + quote(value) }
+        if let description = node.description, !description.isEmpty, description != node.title { line += " description=" + quote(description) }
+        if !node.states.isEmpty { line += " {" + node.states.joined(separator: ", ") + "}" }
+        if !node.actions.isEmpty { line += " actions=[" + node.actions.joined(separator: ", ") + "]" }
+        if let r = node.frame { line += " frame=(\(number(r.x)),\(number(r.y)),\(number(r.width)),\(number(r.height)))" }
+        return line
+    }
+
     public static func render(_ nodes: [CUAAccessibilityNode], windowTitle: String? = nil, truncated: Bool = false) -> String {
         var lines: [String] = []
-        func quote(_ value: String, limit: Int = 80) -> String {
-            let clipped = String(value.prefix(limit)) + (value.count > limit ? "…" : "")
-            return "\"" + clipped.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\r", with: "\\r") + "\""
-        }
         func visit(_ node: CUAAccessibilityNode, depth: Int) {
-            guard !node.states.contains("hidden"), !node.states.contains("invalid"), !node.role.isEmpty else { return }
-            let role = node.role.hasPrefix("AX") ? String(node.role.dropFirst(2)) : node.role
-            var line = String(repeating: "  ", count: depth) + "[\(node.index)] \(role.prefix(1).lowercased() + role.dropFirst())"
-            if let subrole = node.subrole { line += " subrole=" + quote(subrole) }
-            if let identifier = node.identifier { line += " identifier=" + quote(identifier) }
-            if let title = node.title, !title.isEmpty { line += " " + quote(title) }
-            if let value = node.value, !value.isEmpty { line += " value=" + quote(value) }
-            if let description = node.description, !description.isEmpty, description != node.title { line += " description=" + quote(description) }
-            if !node.states.isEmpty { line += " {" + node.states.joined(separator: ", ") + "}" }
-            if !node.actions.isEmpty { line += " actions=[" + node.actions.joined(separator: ", ") + "]" }
-            if let r = node.frame { line += " frame=(\(number(r.x)),\(number(r.y)),\(number(r.width)),\(number(r.height)))" }
-            lines.append(line)
+            guard isRenderable(node) else { return }
+            lines.append(String(repeating: "  ", count: depth) + "[\(node.index)] " + nodeBody(node))
             node.children.forEach { visit($0, depth: depth + 1) }
         }
         nodes.forEach { visit($0, depth: 0) }

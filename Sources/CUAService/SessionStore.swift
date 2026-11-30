@@ -31,11 +31,11 @@ actor SessionStore {
     }
     deinit { cleanupTask?.cancel() }
 
-    func startCleanup(interval: Duration = .seconds(600)) {
+    func startCleanup(intervalNanoseconds: UInt64 = 600_000_000_000) {
         guard cleanupTask == nil else { return }
         cleanupTask = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: interval) } catch { return }
+                do { try await Task.sleep(nanoseconds: intervalNanoseconds) } catch { return }
                 await self?.removeExpired()
             }
         }

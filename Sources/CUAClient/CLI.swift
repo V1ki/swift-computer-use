@@ -70,7 +70,7 @@ enum CUACommandLine {
       press-key --app ID --key CHORD [--duration-ms N]
       type --app ID --text S [--element N]
       scroll --app ID [--direction up|down|left|right] [--pages N]
-             [--x F --y F] [--element N]
+             [--x F --y F] [--element N] [--strategy auto|ax|events]
       set-value --app ID --element N --value S
       drag --app ID --from-x F --from-y F --to-x F --to-y F
       paste --app ID --text S [--format text|md|html]
@@ -133,8 +133,15 @@ enum CUACommandLine {
             // reuse a preceding foreground mode. Local session/doctor/ping commands
             // remain usable when the service is unavailable or older.
             if commandTools[command] != nil || command == "call" || command == "mcp" || command == "ax" {
-                _ = try await client.send(method: "setOptions",
-                                          params: .object(["activate": .bool(args.flags.contains("activate"))]))
+                var optParams: [String: JSONValue] = ["activate": .bool(args.flags.contains("activate"))]
+                let explicitCallSession = (command == "call" && args.positionals.count == 3)
+                    ? (try? CUACodec.decode(JSONValue.self, from: Data(args.positionals[2].utf8)))?["sessionId"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+                    : nil
+                let envSession = ProcessInfo.processInfo.environment["SWIFTCUA_SESSION"].flatMap { $0.isEmpty ? nil : $0 }
+                if let session = args.options["session"] ?? explicitCallSession ?? envSession ?? (command == "mcp" ? nil : "cli-default") {
+                    optParams["sessionId"] = .string(session)
+                }
+                _ = try await client.send(method: "setOptions", params: .object(optParams))
             }
             switch command {
             case "ax":
@@ -219,6 +226,13 @@ enum CUACommandLine {
     }
 
     static func parameters(_ args: CLIArguments, command: String, tool: MCPTool) throws -> JSONValue {
+        // CLI-only extension; retain the existing MCP tool surface unchanged.
+        var tool = tool
+        if command == "scroll" {
+            var properties = tool.properties
+            properties["strategy"] = .object(["type": "string", "enum": .array(["auto", "ax", "events"])])
+            tool = MCPTool(name: tool.name, method: tool.method, description: tool.description, properties: properties, required: tool.required)
+        }
         var allowed = Set(optionFields.filter { tool.properties[$0.value] != nil }.map(\.key))
         if command == "apps" { allowed.formUnion(["windows", "running", "installed"]) }
         if command == "windows" { allowed.insert("app") }

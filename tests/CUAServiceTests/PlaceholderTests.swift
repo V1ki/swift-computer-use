@@ -7,13 +7,13 @@ import CUACore
 actor FakeEngine: CUAEngine {
     var calls: [String] = []
     var granted = CUAPermissions(screenRecording: true, accessibility: true)
-    var listDelay: Duration = .zero
+    var listDelay: UInt64 = 0
     func setPermissions(_ value: CUAPermissions) { granted = value }
-    func setDelay(_ value: Duration) { listDelay = value }
+    func setDelay(nanoseconds value: UInt64) { listDelay = value }
     func permissions() async -> CUAPermissions { granted }
     func listApps(includeWindows: Bool) async throws -> [CUAAppInfo] {
         calls.append("listApps")
-        try await Task.sleep(for: listDelay)
+        try await Task.sleep(nanoseconds: listDelay)
         return [CUAAppInfo(id: "test.app", displayName: "Fake")]
     }
     func listWindows() async throws -> [CUAWindowInfo] { [] }
@@ -90,7 +90,7 @@ final class ServiceTests: XCTestCase, @unchecked Sendable {
         let (engine, _, router) = try fixture()
         let response = await router.route(RPCRequest(id: .int(1), method: "listApps"))
         XCTAssertEqual(response?.result?["apps"]?.arrayValue?.first?["id"]?.stringValue, "test.app")
-        await engine.setDelay(.seconds(2))
+        await engine.setDelay(nanoseconds: 2_000_000_000)
         let timed = await router.route(RPCRequest(id: .int(2), method: "listApps", params: .object(["deadlineMilliseconds": .int(10)])))
         XCTAssertEqual(timed?.error?.code, CUAErrorCode.timeout.rawValue)
     }

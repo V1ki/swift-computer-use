@@ -5,9 +5,21 @@ import UniformTypeIdentifiers
 import CUACore
 
 enum ScreenCapture {
+    static func compositedWindow(_ window: CUAWindowInfo, region: CUARect? = nil) throws -> CUAScreenshot {
+        guard #unavailable(macOS 14.0) else {
+            throw CUAError(code: .unsupported, message: "Composited popup capture currently supports Monterey/Ventura")
+        }
+        let b = region ?? window.bounds
+        let rect = CGRect(x: b.x, y: b.y, width: b.width, height: b.height)
+        return try image(cgImage: LegacyScreenCapture.image(rect: rect, windowID: nil), rect: rect, app: window.app, windowID: window.id)
+    }
+
     static func capture(_ params: CaptureScreenshotParams, windows: [CUAWindowInfo]) async throws -> [CUAScreenshot] {
         // 只预检，绝不调用 CGRequestScreenCaptureAccess 或主动触发授权。
         guard CGPreflightScreenCaptureAccess() else { throw CUAError.permissionMissing("ScreenRecording") }
+        if #available(macOS 14.0, *) {} else {
+            return try await captureLegacy(params, windows: windows)
+        }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             if let displayID = params.displayId {
@@ -56,6 +68,39 @@ enum ScreenCapture {
             throw CUAError(code: .captureFailed, message: "ScreenCaptureKit: \(error.localizedDescription)")
         }
     }
+    /// Monterey/Ventura path: avoid relying on stream frames on older GPUs.
+    private static func captureLegacy(_ params: CaptureScreenshotParams, windows: [CUAWindowInfo]) async throws -> [CUAScreenshot] {
+        if params.displayId != nil || (params.app == nil && params.windowId == nil) {
+            guard params.app == nil, params.windowId == nil else {
+                throw CUAError.invalidParams("displayId cannot be combined with app/windowId", method: "captureScreenshot")
+            }
+            let display = params.displayId ?? CGMainDisplayID()
+            guard CGDisplayIsActive(display) != 0 else { throw CUAError(code: .elementNotFound, message: "Display not found") }
+            let rect = CGDisplayBounds(display)
+            return [try image(cgImage: LegacyScreenCapture.image(rect: rect, windowID: nil),
+                              rect: rect, app: nil, windowID: nil)]
+        }
+        var targets = windows.filter { window in
+            (params.app == nil || window.app == params.app) && (params.windowId == nil || window.id == params.windowId)
+        }
+        guard !targets.isEmpty else { throw CUAError(code: .elementNotFound, message: "No matching window to capture") }
+        targets.sort { $0.isFocused && !$1.isFocused }
+        var screenshots: [CUAScreenshot] = []
+        for target in targets {
+            let bounds = target.bounds
+            let rect = CGRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height)
+            var screenshot = try image(cgImage: LegacyScreenCapture.image(rect: rect, windowID: target.id),
+                                       rect: rect, app: target.app, windowID: target.id)
+            screenshot.zIndex = targets.count - screenshots.count
+            screenshots.append(screenshot)
+            if let separator = screenshot.url.firstIndex(of: ","),
+               let jpeg = Data(base64Encoded: String(screenshot.url[screenshot.url.index(after: separator)...])) {
+                await PreviewHub.shared.publish(CUAPreviewFrame(jpeg: jpeg, app: target.app, windowID: target.id))
+            }
+        }
+        return screenshots
+    }
+
     private static func area(_ rect: CGRect) -> Double { rect.isNull ? 0 : rect.width * rect.height }
     private static func scale(for display: CGDirectDisplayID) -> Double {
         guard let mode = CGDisplayCopyDisplayMode(display), mode.width > 0 else { return 1 }
@@ -78,10 +123,19 @@ enum ScreenCapture {
     private static func image(filter: SCContentFilter, rect: CGRect, scale: Double, app: String?, windowID: UInt32?) async throws -> CUAScreenshot {
         let config = SCStreamConfiguration()
         config.showsCursor = false
-        config.ignoreShadowsSingleWindow = true
+        if #available(macOS 14.0, *) {
+            config.ignoreShadowsSingleWindow = true
+            config.ignoreGlobalClipSingleWindow = true
+        }
+        if #available(macOS 14.2, *) {
+            config.includeChildWindows = false
+        }
         let dimensions = Coordinates.pixels(CUARect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height), scale: scale)
         config.width = dimensions.0
         config.height = dimensions.1
+        guard #available(macOS 14.0, *) else {
+            throw CUAError(code: .unsupported, message: "Single-shot ScreenCaptureKit requires macOS 14")
+        }
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {

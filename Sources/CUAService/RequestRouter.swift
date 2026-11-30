@@ -39,7 +39,7 @@ actor RequestRouter {
     }
 
     func route(_ request: RPCRequest) async -> RPCResponse? {
-        let start = ContinuousClock.now
+        let start = DispatchTime.now().uptimeNanoseconds
         log.debug("method=\(request.method) paramKeys=\((request.params?.objectValue?.keys.sorted() ?? []).joined(separator: ","))")
         let response: RPCResponse
         do {
@@ -59,7 +59,7 @@ actor RequestRouter {
             let result = try await withThrowingTaskGroup(of: JSONValue.self) { group in
                 group.addTask { try await self.dispatch(method, params: request.params) }
                 group.addTask {
-                    try await Task.sleep(for: .milliseconds(timeout))
+                    try await Task.sleep(nanoseconds: UInt64(timeout) * 1_000_000)
                     throw CUAError(code: .timeout, message: "\(method.rawValue) exceeded \(timeout)ms")
                 }
                 defer { group.cancelAll() }
@@ -74,7 +74,7 @@ actor RequestRouter {
             log.error("method=\(request.method) internal error: \(error)")
             response = RPCResponse(id: request.id, error: CUAError(code: .internalError, message: "Internal service error"))
         }
-        log.info("method=\(request.method) elapsed=\(start.duration(to: .now)) code=\(response.error?.code ?? 0)")
+        log.info("method=\(request.method) elapsedMs=\((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000) code=\(response.error?.code ?? 0)")
         // 合法通知不返回响应；版本不合法的消息仍返回 invalidRequest。
         return request.id == nil && request.jsonrpc == "2.0" ? nil : response
     }
@@ -156,12 +156,12 @@ actor RequestRouter {
             return try CUACodec.jsonValue(ClickTextResult(match: try await engine.clickText(value)))
         case .setOptions:
             let value = try decode(SetOptionsParams.self, params, method)
-            await engine.setOptions(activate: value.activate ?? false)
+            await engine.setOptions(activate: value.activate ?? false, sessionId: value.sessionId)
             return .object([:])
         case .endSession:
             let value = try decode(EndSessionParams.self, params, method)
             try await sessions.endSession(value.sessionId)
-            await engine.resetSessionState()
+            await engine.resetSessionState(sessionId: value.sessionId)
             return .object([:])
         }
     }

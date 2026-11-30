@@ -11,7 +11,7 @@ import PackageDescription
 let package = Package(
     name: "SwiftCUA",
     platforms: [
-        .macOS(.v14),
+        .macOS("12.3"),
     ],
     products: [
         .library(name: "CUACore", targets: ["CUACore"]),

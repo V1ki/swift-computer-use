@@ -12,13 +12,16 @@ CONFIG="${CONFIG:-release}"
 VERSION="${VERSION:-0.1.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(date +%Y%m%d%H%M)}"
 SCRATCH="${SCRATCH:-$ROOT/.build-release}"
-APP="$ROOT/build/SwiftCUA.app"
+APP="${APP_OUTPUT:-$ROOT/build/SwiftCUA.app}"
+BUILD_ARGS=(-c "$CONFIG" --scratch-path "$SCRATCH")
+# Build on a modern Mac for an Intel Monterey host without installing Xcode there.
+if [[ -n "${ARCH:-}" ]]; then BUILD_ARGS+=(--arch "$ARCH"); fi
 
 echo "==> swift build ($CONFIG)"
-swift build -c "$CONFIG" --scratch-path "$SCRATCH" --product cua-service
-swift build -c "$CONFIG" --scratch-path "$SCRATCH" --product cua
+swift build "${BUILD_ARGS[@]}" --product cua-service
+swift build "${BUILD_ARGS[@]}" --product cua
 
-BIN_DIR="$SCRATCH/$CONFIG"
+BIN_DIR="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)"
 for product in cua-service cua; do
     [[ -x "$BIN_DIR/$product" ]] || { echo "missing product: $BIN_DIR/$product" >&2; exit 1; }
 done

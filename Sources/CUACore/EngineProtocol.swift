@@ -51,10 +51,13 @@ public protocol CUAEngine: Sendable {
     func clickText(_ params: ClickTextParams) async throws -> CUATextMatch
 
     /// Toggles whether actions may raise the target app and move the real
-    /// cursor. Default is background-only (false).
-    func setOptions(activate: Bool) async
+    /// cursor, isolated to `sessionId` when provided. Default is background-only (false).
+    func setOptions(activate: Bool, sessionId: String?) async
 
-    /// Drops cached per-app state (used by `endSession`).
+    /// Drops cached state for a specific session (falls back to `resetSessionState()`).
+    func resetSessionState(sessionId: String?) async
+
+    /// Drops all cached per-session / per-app state.
     func resetSessionState() async
 }
 
@@ -73,10 +76,18 @@ public extension CUAEngine {
     }
 
     func resetSessionState() async {}
+
+    func resetSessionState(sessionId: String?) async {
+        await resetSessionState()
+    }
 }
 
 public extension CUAEngine {
-    func setOptions(activate: Bool) async {}
+    func setOptions(activate: Bool, sessionId: String?) async {}
+
+    func setOptions(activate: Bool) async {
+        await setOptions(activate: activate, sessionId: nil)
+    }
 
     func findText(_ params: FindTextParams) async throws -> [CUATextMatch] {
         throw CUAError(code: .unsupported, message: "findText is not implemented by this engine")

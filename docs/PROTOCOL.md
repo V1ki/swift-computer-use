@@ -74,7 +74,7 @@
 | `click` | `app` (req), `elementIndex?` \| `x`,`y`；`clickCount?`,`mouseButton?`,`key?`,`durationMilliseconds?`,`windowId?`,`coordinateSpace?`,`strategy?` | `ActionResult` |
 | `pressKey` | `app` (req), `key` (req), `durationMilliseconds?`, `windowId?` | `ActionResult` |
 | `typeText` | `app` (req), `text` (req), `elementIndex?`, `windowId?` | `ActionResult` |
-| `scroll` | `app` (req), `direction?` \| `scrollX`,`scrollY`；`elementIndex?`,`x?`,`y?`,`pages?`,`pixels?` | `ActionResult` |
+| `scroll` | `app` (req), `direction?` \| `scrollX`,`scrollY`；`elementIndex?`,`x?`,`y?`,`pages?`,`pixels?`,`windowId?`,`strategy?`=`auto`\|`ax`\|`events` | `ActionResult` |
 | `setValue` | `app`,`elementIndex`,`value` (req) | `ActionResult` |
 | `drag` | `app`,`fromX`,`fromY`,`toX`,`toY` (req) | `ActionResult` |
 | `paste` | `app`,`text` (req), `format?`=`text`\|`md`\|`html` | `ActionResult` |
@@ -181,6 +181,29 @@ useOCR 默认 true，ocrOnly 跳过 AX；OCR 仍需录屏权限。
 后台稀疏树会如实返回，不设置 AXEnhancedUserInterface/AXManualAccessibility。
 只有显式 activate=true 时，缺窗口 AX 的应用才允许激活后重新读取。
 clickText 后台只尝试可用 AXPress；接受不等于生效；像素路径需要显式 activate。
+
+### scroll 策略与证据
+
+`strategy` 可省略或 null（默认 `auto`），旧 JSON/Swift 调用保持兼容。`events` 只走原合成事件；
+`ax` 只走 AX，全部不可用返回 unsupported 而不投递事件。CLI 对应 `--strategy auto|ax|events`。
+
+对于 direction + pages 请求，auto 按层级遍历目标到窗口的祖先：
+1. 实际暴露的方向动作，优先 `AXScroll{方向}ByPage`，再 `AXScroll{方向}`，每页一次。
+2. 实际声明的 `AXVerticalScrollBar` / `AXHorizontalScrollBar` 引用，确认 AXScrollBar、
+   AXValue 可读且 `AXUIElementIsAttributeSettable` 为真。有效 min/max 下每页近似范围的 10%；
+   无有效范围则假设 0…1、每页 0.1 并夹紧，所有假设写 evidence。
+3. 实际声明的 increment/decrement page button，随后普通 increment/decrement button，
+   必须暴露 AXPress；每页按一次，普通按钮的步长由 App 决定并记录近似。
+4. auto 最后回退既有 PID/全局事件路径，仍遵守 activate 策略。
+
+AX 路径本身绝不激活、移动鼠标或发事件，即使 activate=true。path 分别为
+`ax-scroll-action` / `ax-scrollbar-value` / `ax-scrollbar-button` / `pid-scroll` / `global-scroll`。
+AX changed 使用滚动条值变化或同一可见子元素 frame 位移，无法比较时省略（nil），
+accepted 不等于生效。任一调用被接受后不换路线重放（包括部分多页成功/边界），
+evidence 含 before/after、调用次数、AX 状态及桌面前后观测。
+分数页仅用数值路径，离散调用最多 100 页；pixels/raw delta/非正页数无精确 AX 等价，
+auto 保留原事件语义，ax 返回 unsupported。无 element 时只接受命中目标 PID 的元素；
+无法命中不猜测滚动容器。MCP 原工具 schema 不增加 strategy，默认 auto。
 
 ## 10. 执行策略（默认后台）
 

@@ -80,11 +80,11 @@ extension SkyEngine {
         info["permissions"] = .object(["accessibility": .bool(AXIsProcessTrusted()), "screenRecording": .bool(CGPreflightScreenCaptureAccess())])
         return .object(info)
     }
-    func observe(_ app: String, index: Int?) -> JSONValue {
+    func observe(_ app: String, index: Int?, sessionId: String? = nil, windowID: UInt32? = nil) -> JSONValue {
         guard let running = try? AppCatalog.running(app) else { return .null }
         let axApp = AXUIElementCreateApplication(running.processIdentifier)
         AXUIElementSetMessagingTimeout(axApp, 0.08)
-        let element = index.flatMap { try? resolve(running, index: $0, windowID: nil) }
+        let element = index.flatMap { try? resolve(running, index: $0, windowID: windowID, sessionId: sessionId) }
             ?? AXAccess.element(AXAccess.value(axApp, kAXFocusedUIElementAttribute))
         var values: [String: JSONValue] = [:]
         if let element {
@@ -94,21 +94,20 @@ extension SkyEngine {
         }
         return .object(["element": .object(values), "windows": (try? CUACodec.jsonValue(AppCatalog.windows().filter { $0.app == AppCatalog.identifier(running) })) ?? .null])
     }
-    func result(before: JSONValue, desktop: JSONValue, app: String, index: Int?, path: String) -> CUAActionResult {
+    func result(before: JSONValue, desktop: JSONValue, app: String, index: Int?, sessionId: String? = nil, windowID: UInt32? = nil, path: String) -> CUAActionResult {
         // A short bounded settle, never retry a mutation automatically.
         InputSynthesis.pause(60)
-        let after = observe(app, index: index)
+        let after = observe(app, index: index, sessionId: sessionId, windowID: windowID)
         return CUAActionResult(changed: before == .null || after == .null ? nil : AXPrimitive.changed(before: before, after: after), path: path,
                                evidence: .object(["before": before, "after": after, "desktopBefore": desktop, "desktopAfter": desktopInfo(), "scope": "target attributes and window metadata; not proof of intended outcome"]))
     }
     public func ax(_ method: CUAMethod, params: AXParams) async throws -> JSONValue {
-        let trace = CursorTrace(action: method.rawValue, allowActivation: actionActivation)
-        return try InputSynthesis.$context.withValue(InputContext(allowActivation: actionActivation, trace: trace)) {
-            trace.record("before")
-            defer { trace.record("after") }
-            try AXAccess.checkPermission()
+        try await serialized(sessionId: params.sessionId, action: method.rawValue) {
+            if testOverrides?.skipPermissionCheck != true {
+                try AXAccess.checkPermission()
+            }
             let app = try AppCatalog.running(params.app)
-            let element = try resolve(app, index: params.elementIndex, windowID: params.windowId)
+            let element = try resolve(app, index: params.elementIndex, windowID: params.windowId, sessionId: params.sessionId)
             switch method {
             case .axAttributes:
                 let names = try AXAccess.attributes(element)
@@ -125,7 +124,8 @@ extension SkyEngine {
                 return .object(["attribute": .string(name), "value": raw.map { AXAccess.json($0) } ?? .null])
             case .axSet, .axFocus, .axAction:
                 let desktop = desktopInfo()
-                let before = observe(params.app, index: params.elementIndex)
+                let before = observe(params.app, index: params.elementIndex, sessionId: params.sessionId, windowID: params.windowId)
+                let targetWindow = dirtyWindowID(for: app, sessionId: params.sessionId, explicit: params.windowId)
                 let name: String
                 if method == .axAction {
                     name = try AXPrimitive.name(params.action, available: AXAccess.actions(element))
@@ -143,9 +143,13 @@ extension SkyEngine {
                     try AXAccess.check(AXUIElementSetAttributeValue(element, name as CFString, encoded), context: "Write \(name)")
                     InputSynthesis.pause(60)
                     let after = AXAccess.value(element, name).map { AXAccess.json($0) }
+                    await WindowStream.shared.markDirty(windowID: targetWindow)
                     return try CUACodec.jsonValue(CUAActionResult(changed: AXPrimitive.changed(before: previous, after: after), path: "ax-set:\(name)", evidence: .object(["before": previous ?? .null, "after": after ?? .null, "requested": value, "matchesRequested": .bool(after == AXAccess.json(encoded)), "desktopBefore": desktop, "desktopAfter": desktopInfo()])))
                 }
-                return try CUACodec.jsonValue(result(before: before, desktop: desktop, app: params.app, index: params.elementIndex, path: "ax-action:\(name)"))
+                let actionResult = result(before: before, desktop: desktop, app: params.app, index: params.elementIndex,
+                                          sessionId: params.sessionId, windowID: params.windowId, path: "ax-action:\(name)")
+                await WindowStream.shared.markDirty(windowID: targetWindow)
+                return try CUACodec.jsonValue(actionResult)
             default: throw CUAError.invalidParams("Not an AX primitive", method: method.rawValue)
             }
         }

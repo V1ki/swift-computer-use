@@ -19,37 +19,43 @@ final class InputPolicyTests: XCTestCase {
         }
     }
 
-    func testBackgroundRejectsEveryGlobalPrimitiveBeforePosting() throws {
+    func testBackgroundRejectsEveryGlobalPrimitiveBeforePosting() async throws {
         let poster = RecordingPoster()
-        try InputSynthesis.$context.withValue(InputContext(poster: poster)) {
+        try await InputSynthesis.$context.withValue(InputContext(poster: poster)) {
             let key = try KeyChord.parse("Return")
-            let operations: [() throws -> Void] = [
+            let operations: [@Sendable () async throws -> Void] = [
                 { try InputSynthesis.post(CGEvent(source: nil)) },
                 { try InputSynthesis.key(key, duration: 0) },
                 { try InputSynthesis.text("hello 😀") },
                 { try InputSynthesis.mouse(.mouseMoved, at: .zero) },
                 { try InputSynthesis.click(at: .zero, button: .left, count: 1, flags: [], duration: 0) },
-                { try InputSynthesis.paste("not written to clipboard", format: .text) }
+                { try await InputSynthesis.paste("not written to clipboard", format: .text) }
             ]
             for operation in operations {
-                XCTAssertThrowsError(try operation()) { XCTAssertEqual(($0 as? CUAError)?.code, .inputRejected) }
+                do {
+                    try await operation()
+                    XCTFail("Expected inputRejected")
+                } catch {
+                    XCTAssertEqual((error as? CUAError)?.code, .inputRejected)
+                }
             }
         }
         XCTAssertEqual(poster.counts.0, 0)
         XCTAssertTrue(poster.counts.1.isEmpty)
     }
 
-    func testBackgroundPrimitivesOnlyUseTargetPoster() throws {
+    func testBackgroundPrimitivesOnlyUseTargetPoster() async throws {
         let poster = RecordingPoster()
-        try InputSynthesis.$context.withValue(InputContext(poster: poster)) {
+        try await InputSynthesis.$context.withValue(InputContext(poster: poster)) {
             try InputSynthesis.key(KeyChord.parse("Return"), duration: 0, pid: 123)
             try InputSynthesis.text("x", pid: 123)
             try InputSynthesis.click(at: .zero, button: .left, count: 1, flags: [], duration: 0, pid: 123)
             try InputSynthesis.scroll(at: .zero, dx: 0, dy: 1, pid: 123)
             try InputSynthesis.drag(from: .zero, to: CGPoint(x: 2, y: 3), pid: 123, steps: 1)
+            try await InputSynthesis.paste("isolated", format: .text, pid: 123)
         }
         XCTAssertEqual(poster.counts.0, 0)
-        XCTAssertEqual(poster.counts.1, Array(repeating: 123, count: 10))
+        XCTAssertEqual(poster.counts.1, Array(repeating: 123, count: 12))
     }
 
     func testForegroundExplicitlyAllowsGlobalPosterAndRestoresPolicy() throws {

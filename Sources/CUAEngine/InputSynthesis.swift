@@ -70,34 +70,50 @@ enum InputSynthesis {
             if i < count { pause(60) }
         }
     }
-    static func paste(_ text: String, format: CUAPasteFormat) throws {
-        try requireGlobalPermission()
-        let board = NSPasteboard.general
-        // 保留每个 item 的所有具体数据类型；不持有已被 clearContents 失效的 lazy provider。
-        let saved = (board.pasteboardItems ?? []).map { item -> [NSPasteboard.PasteboardType: Data] in
-            var values: [NSPasteboard.PasteboardType: Data] = [:]
-            for type in item.types { if let data = item.data(forType: type) { values[type] = data } }
-            return values
+    static func paste(_ text: String, format: CUAPasteFormat, pid: pid_t? = nil) async throws {
+        if pid == nil {
+            try requireGlobalPermission()
         }
-        board.clearContents()
-        board.setString(text, forType: .string)
-        if format == .html { board.setString(text, forType: .html) }
-        if format == .md { board.setString(text, forType: NSPasteboard.PasteboardType("net.daringfireball.markdown")) }
-        let writtenVersion = board.changeCount
-        defer {
-            // 用户/其他程序同时写入剪贴板时不覆盖新内容。
-            if board.changeCount == writtenVersion {
-                board.clearContents()
-                let items = saved.map { values in
-                    let item = NSPasteboardItem()
-                    for (type, data) in values { item.setData(data, forType: type) }
-                    return item
-                }
-                if !items.isEmpty { board.writeObjects(items) }
+        let isLivePoster = context.poster is QuartzEventPoster
+        let requireConsumption = (pid == nil) && isLivePoster
+        let timeoutMs: UInt64 = !isLivePoster ? 40 : (pid == nil ? 1_000 : 250)
+        let chord = try KeyChord.parse("Cmd+v")
+        try await performPaste(
+            useTemporaryPasteboard: !isLivePoster,
+            text: text,
+            format: format,
+            timeoutMs: timeoutMs,
+            requireConsumption: requireConsumption,
+            chord: chord,
+            pid: pid
+        )
+    }
+
+    @MainActor
+    private static func performPaste(
+        useTemporaryPasteboard: Bool,
+        text: String,
+        format: CUAPasteFormat,
+        timeoutMs: UInt64,
+        requireConsumption: Bool,
+        chord: KeyChord,
+        pid: pid_t?
+    ) async throws {
+        let pb = useTemporaryPasteboard ? NSPasteboard.withUniqueName() : .general
+        defer { if useTemporaryPasteboard { pb.releaseGlobally() } }
+        try await ClipboardPaste.perform(
+            pasteboard: pb,
+            text: text,
+            format: format,
+            timeoutMs: timeoutMs,
+            requireConsumption: requireConsumption
+        ) {
+            if let pid {
+                try InputSynthesis.key(chord, pid: pid)
+            } else {
+                try InputSynthesis.key(chord)
             }
         }
-        try key(KeyChord.parse("Cmd+v"))
-        pause(250)
     }
 }
 
@@ -172,39 +188,12 @@ extension InputSynthesis {
 
     static func drag(from start: CGPoint, to end: CGPoint, pid: pid_t, steps: Int = 24) throws {
         try mouse(.leftMouseDown, at: start, pid: pid)
+        defer { try? mouse(.leftMouseUp, at: end, pid: pid) }
         for step in 1...steps {
             pause(12)
             let t = Double(step) / Double(steps)
             try mouse(.leftMouseDragged, at: CGPoint(x: start.x + (end.x - start.x) * t,
                                                      y: start.y + (end.y - start.y) * t), pid: pid)
         }
-        try mouse(.leftMouseUp, at: end, pid: pid)
-    }
-
-    static func paste(_ text: String, format: CUAPasteFormat, pid: pid_t) throws {
-        let board = NSPasteboard.general
-        let saved = (board.pasteboardItems ?? []).map { item -> [NSPasteboard.PasteboardType: Data] in
-            var values: [NSPasteboard.PasteboardType: Data] = [:]
-            for type in item.types { if let data = item.data(forType: type) { values[type] = data } }
-            return values
-        }
-        board.clearContents()
-        board.setString(text, forType: .string)
-        if format == .html { board.setString(text, forType: .html) }
-        if format == .md { board.setString(text, forType: NSPasteboard.PasteboardType("net.daringfireball.markdown")) }
-        let writtenVersion = board.changeCount
-        defer {
-            if board.changeCount == writtenVersion {
-                board.clearContents()
-                let items = saved.map { values in
-                    let item = NSPasteboardItem()
-                    for (type, data) in values { item.setData(data, forType: type) }
-                    return item
-                }
-                if !items.isEmpty { board.writeObjects(items) }
-            }
-        }
-        try key(KeyChord.parse("Cmd+v"), pid: pid)
-        pause(250)
     }
 }

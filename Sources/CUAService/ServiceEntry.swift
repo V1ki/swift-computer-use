@@ -78,9 +78,15 @@ struct ServiceMain {
         }
     }
 
-    /// 无 UI 模式：主线程只等异步服务器结束，不创建 NSApplication。
+    /// 无 UI 模式：主线程驱动 RunLoop（使 MainActor 任务如剪贴板懒提供者正常执行），不创建 NSApplication。
     private static func runHeadless(server: SocketServer, sessions: SessionStore) {
-        let done = DispatchSemaphore(value: 0)
+        final class StopFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func markDone() { lock.lock(); done = true; lock.unlock(); CFRunLoopWakeUp(CFRunLoopGetMain()) }
+            var isDone: Bool { lock.lock(); defer { lock.unlock() }; return done }
+        }
+        let flag = StopFlag()
         Task.detached {
             do {
                 try server.start(installSignalHandlers: true)
@@ -91,9 +97,11 @@ struct ServiceMain {
                 FileHandle.standardError.write(Data("SwiftCUA service: \(error)\n".utf8))
                 exit(1)
             }
-            done.signal()
+            flag.markDone()
         }
-        done.wait()
+        while !flag.isDone {
+            _ = RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25))
+        }
     }
 
     @MainActor

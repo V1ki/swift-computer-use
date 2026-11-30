@@ -198,7 +198,7 @@ final class PreviewUI: NSObject, NSWindowDelegate {
     private func scheduleIdleHide() {
         idleTask?.cancel()
         idleTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(3)) }
+            do { try await Task.sleep(nanoseconds: 3_000_000_000) }
             catch { return }
             self?.fadeOut()
         }

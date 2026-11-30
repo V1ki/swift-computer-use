@@ -27,6 +27,17 @@ reverse-engineering study of the `Codex Computer Use.app` service — with a dro
 
 ## 2. 快速开始
 
+运行要求：macOS 12.3 及以上（包括 Monterey 12.7），Intel 与 Apple Silicon
+需要对应架构的安装包。源码构建需要 Swift 6；运行编译好的 App 不需要 Xcode，
+原生 `cua mcp` 也不需要 Node.js。只有 JS 桥接层需要 Node.js 18 及以上。
+
+macOS 12.3–13 使用公开的 CoreGraphics 截图接口，以兼容旧 Intel 显卡；
+macOS 14 及以上保留 ScreenCaptureKit 常驻窗口流与 `SCScreenshotManager`。
+旧系统的自带预览按截图请求更新，不提供常驻流预览。Monterey 的文字输入使用
+已有的剪贴板保存/恢复路径，避免 Unicode 模拟按键被应用忽略；普通输入需显式
+指定 `--activate`，后台输入需指定可写的 AX 元素。
+Intel 交叉构建与旧系统部署方法见 [Monterey 支持说明](docs/MONTEREY.md)。
+
 ```bash
 git clone https://github.com/V1ki/swift-computer-use
 cd swift-computer-use

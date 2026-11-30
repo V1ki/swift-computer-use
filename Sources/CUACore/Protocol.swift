@@ -185,7 +185,9 @@ public struct GetAppStateParams: Codable, Sendable, Hashable {
         includeText: Bool? = nil,
         disableDiff: Bool? = nil,
         query: String? = nil,
-        windowId: UInt32? = nil
+        windowId: UInt32? = nil,
+        limit: Int? = nil,
+        depth: Int? = nil
     ) {
         self.app = app
         self.sessionId = sessionId
@@ -194,6 +196,8 @@ public struct GetAppStateParams: Codable, Sendable, Hashable {
         self.disableDiff = disableDiff
         self.query = query
         self.windowId = windowId
+        self.limit = limit
+        self.depth = depth
     }
 }
 
@@ -300,6 +304,8 @@ public struct ScrollParams: Codable, Sendable, Hashable {
     public var scrollX: Double?
     public var scrollY: Double?
     public var windowId: UInt32?
+    /// auto (default): AX cascade then events; ax: no event fallback; events: bypass AX.
+    public var strategy: String?
 
     public init(
         app: String,
@@ -312,7 +318,8 @@ public struct ScrollParams: Codable, Sendable, Hashable {
         pixels: Double? = nil,
         scrollX: Double? = nil,
         scrollY: Double? = nil,
-        windowId: UInt32? = nil
+        windowId: UInt32? = nil,
+        strategy: String? = nil
     ) {
         self.app = app
         self.sessionId = sessionId
@@ -325,6 +332,7 @@ public struct ScrollParams: Codable, Sendable, Hashable {
         self.scrollX = scrollX
         self.scrollY = scrollY
         self.windowId = windowId
+        self.strategy = strategy
     }
 }
 
@@ -458,17 +466,23 @@ public struct CaptureScreenshotParams: Codable, Sendable, Hashable {
     public var sessionId: String?
     public var windowId: UInt32?
     public var displayId: UInt32?
+    public var composited: Bool?
+    public var region: CUARect?
 
     public init(
         app: String? = nil,
         sessionId: String? = nil,
         windowId: UInt32? = nil,
-        displayId: UInt32? = nil
+        displayId: UInt32? = nil,
+        composited: Bool? = nil,
+        region: CUARect? = nil
     ) {
         self.app = app
         self.sessionId = sessionId
         self.windowId = windowId
         self.displayId = displayId
+        self.composited = composited
+        self.region = region
     }
 }
 
@@ -532,6 +546,12 @@ public struct FindTextParams: Codable, Sendable, Hashable {
     /// Skip the AX lookup entirely and locate by OCR (useful to verify the
     /// pixel path, or when the AX tree exists but is known to be wrong).
     public var ocrOnly: Bool?
+    /// Capture the visible desktop region, including app popup surfaces (Monterey).
+    /// With ocrOnly, an empty text query returns all visible OCR lines.
+    public var composited: Bool?
+    /// Global desktop rectangle for composited OCR of popups extending beyond the window.
+    /// Returned matches remain relative to the target window.
+    public var region: CUARect?
     public var windowId: UInt32?
     public var limit: Int?
 
@@ -542,6 +562,8 @@ public struct FindTextParams: Codable, Sendable, Hashable {
         exact: Bool? = nil,
         useOCR: Bool? = nil,
         ocrOnly: Bool? = nil,
+        composited: Bool? = nil,
+        region: CUARect? = nil,
         windowId: UInt32? = nil,
         limit: Int? = nil
     ) {
@@ -551,6 +573,8 @@ public struct FindTextParams: Codable, Sendable, Hashable {
         self.exact = exact
         self.useOCR = useOCR
         self.ocrOnly = ocrOnly
+        self.composited = composited
+        self.region = region
         self.windowId = windowId
         self.limit = limit
     }
@@ -604,8 +628,10 @@ public struct ClickTextResult: Codable, Sendable, Hashable {
 /// default is fully background (AX + pid-targeted events only).
 public struct SetOptionsParams: Codable, Sendable, Hashable {
     public var activate: Bool?
+    public var sessionId: String?
 
-    public init(activate: Bool? = nil) {
+    public init(activate: Bool? = nil, sessionId: String? = nil) {
         self.activate = activate
+        self.sessionId = sessionId
     }
 }

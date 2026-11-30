@@ -13,6 +13,7 @@ struct AXSnapshot: @unchecked Sendable {
     var rootTitle: String?
     var rootFrame: CUARect?
     var rootRole: String?
+    var nextIndex: Int = 0
 
     /// True when the capture actually started at an AXWindow. Lazy apps such as
     /// WeChat return the AXApplication element (children = menu bars) until the
@@ -110,7 +111,24 @@ enum AXAccess {
         var raw: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &raw)
         if status == .cannotComplete { try check(status, context: "Read app windows") }
-        let windows = raw as? [AXUIElement] ?? []
+        var windows = raw as? [AXUIElement] ?? []
+        if windows.isEmpty,
+           element(value(app, kAXMainWindowAttribute)) == nil,
+           element(value(app, kAXFocusedWindowAttribute)) == nil,
+           enableAccessibilityIfNeeded(pid: pid) {
+            for _ in 0..<6 {
+                usleep(50_000)
+                var retryRaw: CFTypeRef?
+                if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &retryRaw) == .success {
+                    windows = retryRaw as? [AXUIElement] ?? []
+                }
+                if !windows.isEmpty
+                    || element(value(app, kAXMainWindowAttribute)) != nil
+                    || element(value(app, kAXFocusedWindowAttribute)) != nil {
+                    break
+                }
+            }
+        }
         if let target {
             // 公开 AX API 不暴露 CGWindowID；以全局 frame + title 匹配，不使用私有 _AXUIElementGetWindow。
             let deadline = ProcessInfo.processInfo.systemUptime + 0.6
@@ -139,6 +157,69 @@ enum AXAccess {
     }
 }
 
+/// Chunk + binary-split child recovery when full `kAXChildrenAttribute` fails due to a stale/broken sibling.
+enum AXChildRecovery {
+    struct Result<Element> {
+        var elements: [Element]
+        var truncated: Bool
+    }
+
+    static func recover<Element>(
+        count: Int,
+        maxValues: Int,
+        chunkSize: Int = 32,
+        budget: inout Int,
+        isExpired: () -> Bool,
+        readChunk: (_ start: Int, _ length: Int) -> [Element]?
+    ) -> Result<Element> {
+        guard count > 0 else { return Result(elements: [], truncated: false) }
+        guard maxValues > 0 else { return Result(elements: [], truncated: true) }
+
+        let limit = min(count, maxValues)
+        var truncated = limit < count
+        let step = max(1, chunkSize)
+
+        var pending: [Range<Int>] = []
+        if limit <= step && limit == count {
+            // Full range 0..<count already failed; split immediately instead of repeating it.
+            pending = split(0..<limit).reversed()
+        } else {
+            var chunks: [Range<Int>] = []
+            var start = 0
+            while start < limit {
+                let end = min(start + step, limit)
+                chunks.append(start..<end)
+                start = end
+            }
+            pending = chunks.reversed()
+        }
+
+        var recovered: [Element] = []
+        while let range = pending.popLast() {
+            if isExpired() || budget <= 0 {
+                truncated = true
+                break
+            }
+            budget -= 1
+            if let values = readChunk(range.lowerBound, range.count) {
+                recovered.append(contentsOf: values)
+            } else if range.count > 1 {
+                pending.append(contentsOf: split(range).reversed())
+            }
+            // Single-element failure (range.count == 1): isolate and skip the unreadable child.
+        }
+        return Result(elements: recovered, truncated: truncated)
+    }
+
+    private static func split(_ range: Range<Int>) -> [Range<Int>] {
+        if range.count <= 4 {
+            return range.map { $0..<($0 + 1) }
+        }
+        let mid = range.lowerBound + range.count / 2
+        return [range.lowerBound..<mid, mid..<range.upperBound]
+    }
+}
+
 /// 有界 DFS，元素引用只在引擎 actor 内持有；每次读取设置短超时。
 final class AccessibilityCapture {
     let maxNodes = 6000
@@ -147,6 +228,7 @@ final class AccessibilityCapture {
     var elements: [Int: AXUIElement] = [:]
     var seen: [CFHashCode: [AXUIElement]] = [:]
     var truncated = false
+    var childRecoveryBudget = 256
     let attributes: [String] = [kAXRoleAttribute, kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute,
                                 kAXIdentifierAttribute, kAXEnabledAttribute, kAXFocusedAttribute, kAXSelectedAttribute,
                                 kAXExpandedAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute, "AXHidden", kAXSubroleAttribute]
@@ -155,11 +237,44 @@ final class AccessibilityCapture {
         try AXAccess.checkPermission()
         let root = try AXAccess.window(pid: pid, target: window)
         let node = try visit(root, depth: 0)
+        var nodes = node.map { [$0] } ?? []
+        // Some Qt editors are exposed only through AXFocusedUIElement, not AXChildren.
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.12)
+        if let focused = AXAccess.element(AXAccess.value(app, kAXFocusedUIElementAttribute)),
+           let frame = AXAccess.frame(focused), let bounds = AXAccess.frame(root),
+           frame.width > 0, frame.height > 0, frame.x >= bounds.x, frame.y >= bounds.y,
+           frame.x + frame.width <= bounds.x + bounds.width, frame.y + frame.height <= bounds.y + bounds.height {
+            var owner: pid_t = 0
+            if AXUIElementGetPid(focused, &owner) == .success, owner == pid {
+                // Qt popovers (including WeChat's sticker search) may expose
+                // only their focused child through the application. Include its
+                // unseen ancestors within this window, without walking into
+                // another window or the application/menu-bar hierarchy.
+                var extraRoot = focused
+                for _ in 0..<10 {
+                    guard let parent = AXAccess.element(AXAccess.value(extraRoot, kAXParentAttribute)),
+                          !(seen[CFHash(parent)] ?? []).contains(where: { CFEqual($0, parent) }),
+                          let role = AXAccess.value(parent, kAXRoleAttribute) as? String,
+                          role != "AXApplication", role != "AXMenuBar",
+                          let r = AXAccess.frame(parent), r.width > 0, r.height > 0,
+                          r.x >= bounds.x, r.y >= bounds.y,
+                          r.x + r.width <= bounds.x + bounds.width,
+                          r.y + r.height <= bounds.y + bounds.height,
+                          !CFEqual(parent, extraRoot) else { break }
+                    var parentPID: pid_t = 0
+                    guard AXUIElementGetPid(parent, &parentPID) == .success, parentPID == pid else { break }
+                    extraRoot = parent
+                }
+                if let extra = try visit(extraRoot, depth: 0) { nodes.append(extra) }
+            }
+        }
         return AXSnapshot(stamp: IndexStamp(pid: pid, windowID: window?.id, capturedAt: Date()), elements: elements,
-                          nodes: node.map { [$0] } ?? [], truncated: truncated,
+                          nodes: nodes, truncated: truncated,
                           rootTitle: AXAccess.value(root, kAXTitleAttribute) as? String,
                           rootFrame: AXAccess.frame(root),
-                          rootRole: AXAccess.value(root, kAXRoleAttribute) as? String)
+                          rootRole: AXAccess.value(root, kAXRoleAttribute) as? String,
+                          nextIndex: elements.count)
     }
     func visit(_ element: AXUIElement, depth: Int) throws -> CUAAccessibilityNode? {
         guard elements.count < maxNodes, depth <= maxDepth, ProcessInfo.processInfo.systemUptime < deadline else { truncated = true; return nil }
@@ -193,7 +308,39 @@ final class AccessibilityCapture {
                                         value: value.map { String($0.prefix(16_384)) }, description: values[3] as? String,
                                         identifier: values[4] as? String, states: states, actions: actions,
                                         frame: AXAccess.frame(position: values[9] as CFTypeRef, size: values[10] as CFTypeRef))
-        let children = values[11] as? [AXUIElement] ?? []
+        let children: [AXUIElement]
+        if let direct = values[11] as? [AXUIElement] {
+            children = direct
+        } else if ProcessInfo.processInfo.systemUptime < deadline {
+            var childCount: CFIndex = 0
+            if AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &childCount) == .success, childCount > 0 {
+                let recovered: AXChildRecovery.Result<AXUIElement> = AXChildRecovery.recover(
+                    count: Int(childCount),
+                    maxValues: maxNodes - elements.count,
+                    budget: &childRecoveryBudget,
+                    isExpired: { ProcessInfo.processInfo.systemUptime >= self.deadline },
+                    readChunk: { start, length in
+                        AXUIElementSetMessagingTimeout(element, Float(min(0.10, max(0.01, self.deadline - ProcessInfo.processInfo.systemUptime))))
+                        var chunk: CFArray?
+                        guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, CFIndex(start), CFIndex(length), &chunk) == .success,
+                              let items = chunk as? [Any] else {
+                            return nil
+                        }
+                        return items.compactMap { rawItem in
+                            let cf = rawItem as CFTypeRef
+                            return CFGetTypeID(cf) == AXUIElementGetTypeID() ? unsafeDowncast(cf, to: AXUIElement.self) : nil
+                        }
+                    }
+                )
+                if recovered.truncated { truncated = true }
+                children = recovered.elements
+            } else {
+                children = []
+            }
+        } else {
+            truncated = true
+            children = []
+        }
         for child in children {
             guard elements.count < maxNodes, ProcessInfo.processInfo.systemUptime < deadline else { truncated = true; break }
             if let captured = try visit(child, depth: depth + 1) { node.children.append(captured) }

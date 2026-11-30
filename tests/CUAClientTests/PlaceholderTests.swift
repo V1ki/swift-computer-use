@@ -76,7 +76,8 @@ final class FakeSocketServer: @unchecked Sendable {
                 let response: RPCResponse
                 if request.method == "ping" {
                     let info = CUAServerInfo(serverVersion: "test-service", apiVersion: mode == .wrongVersion ? "Other-IPC-99" : CUAProtocolVersion.current, permissions: CUAPermissions(screenRecording: true, accessibility: false))
-                    response = RPCResponse(id: id, result: .object(["server": try! CUACodec.jsonValue(info), "sessionId": "test-session"]))
+                    let sid = request.params?["sessionId"]?.stringValue ?? "test-session"
+                    response = RPCResponse(id: id, result: .object(["server": try! CUACodec.jsonValue(info), "sessionId": .string(sid)]))
                 } else if mode == .remoteError {
                     response = RPCResponse(id: id, error: .permissionMissing("Accessibility"))
                 } else if request.method == "listApps" {
@@ -300,6 +301,19 @@ final class CUAClientTests: XCTestCase {
         let stateParams = try CUACommandLine.parameters(CLIArguments(["state", "--app", "test.app", "--no-screenshot", "--window", "12"]), command: "state", tool: state)
         XCTAssertEqual(stateParams["includeScreenshot"], false)
         XCTAssertEqual(stateParams["windowId"], 12)
+    }
+
+    func testCLIDefaultSessionPersistsAcrossInvocations() async throws {
+        let server = try FakeSocketServer(); defer { server.stop() }
+        let oldEnv = getenv("SWIFTCUA_SESSION").map { String(cString: $0) }
+        unsetenv("SWIFTCUA_SESSION")
+        defer { if let oldEnv { setenv("SWIFTCUA_SESSION", oldEnv, 1) } }
+        let r1 = await CUACommandLine.run(["windows", "--socket", server.path, "--json"])
+        let r2 = await CUACommandLine.run(["windows", "--socket", server.path, "--json"])
+        let r3 = await CUACommandLine.run(["--activate", "call", "listApps", "{\"sessionId\":\"custom\"}", "--socket", server.path, "--json"])
+        XCTAssertTrue(r1 == 0 && r2 == 0 && r3 == 0)
+        let sessions = server.recorded.filter { $0.method == "ping" || $0.method == "setOptions" }.map { $0.params?["sessionId"]?.stringValue }
+        XCTAssertEqual(sessions, ["cli-default", "cli-default", "cli-default", "cli-default", "custom", "custom"])
     }
 
     private func request(_ method: String, params: JSONValue = .object([:])) -> JSONValue {

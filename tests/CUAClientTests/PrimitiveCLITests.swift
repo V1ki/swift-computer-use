@@ -8,6 +8,17 @@ final class PrimitiveCLITests: XCTestCase {
         let tool = try XCTUnwrap(MCPTools.all.first { $0.name == names[command] })
         return try CUACommandLine.parameters(args, command: command, tool: tool)
     }
+    func testScrollStrategiesAndDefault() throws {
+        let tool = try XCTUnwrap(MCPTools.all.first { $0.name == "scroll" })
+        let base = ["scroll", "--app", "com.apple.Notes", "--element", "7", "--direction", "down", "--pages", "1"]
+        let old = try CUACommandLine.parameters(CLIArguments(base), command: "scroll", tool: tool)
+        XCTAssertNil(old["strategy"], "Absent strategy retains the server's auto default")
+        for strategy in ["auto", "ax", "events"] {
+            let params = try CUACommandLine.parameters(CLIArguments(base + ["--strategy", strategy]), command: "scroll", tool: tool)
+            XCTAssertEqual(params["strategy"], .string(strategy))
+        }
+        XCTAssertThrowsError(try CUACommandLine.parameters(CLIArguments(base + ["--strategy", "coordinate"]), command: "scroll", tool: tool))
+    }
     func testInfoAndBounds() throws {
         let params = try parameters(command: "info", args: CLIArguments(["info", "--app", "com.apple.finder", "--limit", "20", "--depth", "2"]))
         XCTAssertEqual(params["includeScreenshot"], .bool(false))
