@@ -79,6 +79,43 @@ enum AXScrollPlan {
         let amount = (upper - lower) * 0.1 * pages
         return ValueChange(value: min(upper, max(lower, current + (increasing ? amount : -amount))), assumption: assumption)
     }
+    static func didChange(
+        beforeValues: [Int: Double],
+        afterValues: [Int: Double],
+        beforeFrames: [Int: CUARect],
+        afterFrames: [Int: CUARect]
+    ) -> Bool? {
+        var matchedFrames = 0
+        for (index, before) in beforeFrames {
+            if let after = afterFrames[index] {
+                matchedFrames += 1
+                if abs(after.x - before.x) > 0.5 || abs(after.y - before.y) > 0.5 {
+                    return true
+                }
+            }
+        }
+        // When all sampled child frames remain comparable before and after,
+        // actual content displacement is authoritative over scrollbar AXValue
+        // (some custom scroll views update AXValue without moving content).
+        // If any sampled element vanished (e.g. virtualized rows behind a sticky
+        // header), fall through to scrollbarValues instead of assuming no scroll.
+        if !beforeFrames.isEmpty && matchedFrames == beforeFrames.count {
+            return false
+        }
+        var comparableValues = false
+        for (index, before) in beforeValues {
+            if let after = afterValues[index] {
+                comparableValues = true
+                if abs(after - before) > 0.000001 {
+                    return true
+                }
+            }
+        }
+        if !beforeFrames.isEmpty {
+            return nil
+        }
+        return comparableValues ? false : nil
+    }
 }
 
 /// All mutations here are advertised AX actions/writes. Never activates, focuses,
@@ -189,20 +226,20 @@ enum AXScroll {
         return result
     }
     private static func changed(_ before: Observation, _ after: Observation) -> Bool? {
-        var comparable = false
-        for (index, value) in before.values {
-            if let newValue = after.values[index] {
-                comparable = true
-                if abs(newValue - value) > 0.000001 { return true }
+        var beforeFrames: [Int: CUARect] = [:]
+        var afterFrames: [Int: CUARect] = [:]
+        for (index, sample) in before.frames.enumerated() {
+            beforeFrames[index] = sample.frame
+            if let matched = after.frames.first(where: { CFEqual($0.element, sample.element) }) {
+                afterFrames[index] = matched.frame
             }
         }
-        for sample in before.frames {
-            if let new = after.frames.first(where: { CFEqual($0.element, sample.element) }) {
-                comparable = true
-                if abs(new.frame.x - sample.frame.x) > 0.5 || abs(new.frame.y - sample.frame.y) > 0.5 { return true }
-            }
-        }
-        return comparable ? false : nil
+        return AXScrollPlan.didChange(
+            beforeValues: before.values,
+            afterValues: after.values,
+            beforeFrames: beforeFrames,
+            afterFrames: afterFrames
+        )
     }
     static func attempt(target: AXUIElement, direction: CUAScrollDirection, pages: Double, attempts: inout [JSONValue]) -> Outcome? {
         let containers = containers(from: target, direction: direction)
@@ -256,7 +293,7 @@ enum AXScroll {
                 let after = observe(containers, frameElements: frames)
                 return Outcome(changed: changed(before, after), path: candidate.operation.path,
                                evidence: ["before": before.json, "after": after.json, "attempts": .array(attempts),
-                                          "scope": "Scrollbar values and visible child frame displacement; accepted AX call is not proof of scrolling"])
+                                          "scope": "Visible child frame displacement (authoritative when measurable), falling back to scrollbar values; accepted AX call is not proof of scrolling"])
             }
         }
         return nil

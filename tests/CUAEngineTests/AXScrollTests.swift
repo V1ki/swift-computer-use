@@ -64,4 +64,43 @@ final class AXScrollTests: XCTestCase {
             XCTAssertEqual(try CUACodec.decode(ScrollParams.self, from: CUACodec.encode(params)).strategy, strategy)
         }
     }
+    func testDidChangeRejectsScrollbarOnlyDeltaWhenFramesAreStationary() {
+        let stationary = [0: CUARect(x: 1910, y: -2117, width: 679, height: 2296),
+                          1: CUARect(x: 1981, y: -170, width: 487, height: 41)]
+        let jittered = [0: CUARect(x: 1910, y: -2117.3, width: 679, height: 2296),
+                        1: CUARect(x: 1981.2, y: -170, width: 487, height: 41)]
+        XCTAssertEqual(AXScrollPlan.didChange(beforeValues: [0: 1.0], afterValues: [0: 0.0],
+                                              beforeFrames: stationary, afterFrames: stationary), false)
+        XCTAssertEqual(AXScrollPlan.didChange(beforeValues: [0: 1.0], afterValues: [0: 0.9],
+                                              beforeFrames: stationary, afterFrames: jittered), false)
+    }
+    func testDidChangeDetectsActualFrameDisplacement() {
+        let before = [0: CUARect(x: 100, y: 200, width: 400, height: 600)]
+        let movedY = [0: CUARect(x: 100, y: 80, width: 400, height: 600)]
+        let movedX = [0: CUARect(x: 40, y: 200, width: 400, height: 600)]
+        XCTAssertEqual(AXScrollPlan.didChange(beforeValues: [0: 1.0], afterValues: [0: 0.9],
+                                              beforeFrames: before, afterFrames: movedY), true)
+        XCTAssertEqual(AXScrollPlan.didChange(beforeValues: [:], afterValues: [:],
+                                              beforeFrames: before, afterFrames: movedX), true)
+    }
+    func testDidChangeFallsBackToScrollbarWhenNoComparableFrames() {
+        XCTAssertEqual(AXScrollPlan.didChange(beforeValues: [0: 0.0], afterValues: [0: 0.2],
+                                              beforeFrames: [:], afterFrames: [:]), true)
+        XCTAssertEqual(AXScrollPlan.didChange(beforeValues: [0: 0.0], afterValues: [0: 0.0],
+                                              beforeFrames: [:], afterFrames: [:]), false)
+        XCTAssertNil(AXScrollPlan.didChange(beforeValues: [:], afterValues: [:],
+                                            beforeFrames: [:], afterFrames: [:]))
+        let vanished = [0: CUARect(x: 100, y: 200, width: 400, height: 40)]
+        XCTAssertEqual(AXScrollPlan.didChange(beforeValues: [0: 1.0], afterValues: [0: 0.5],
+                                              beforeFrames: vanished, afterFrames: [:]), true)
+        XCTAssertNil(AXScrollPlan.didChange(beforeValues: [0: 1.0], afterValues: [0: 1.0],
+                                            beforeFrames: vanished, afterFrames: [:]))
+        // Sticky header stays stationary while virtualized row vanishes: fall back to scrollbarValues.
+        let header = CUARect(x: 100, y: 100, width: 400, height: 32)
+        let row = CUARect(x: 100, y: 140, width: 400, height: 40)
+        XCTAssertEqual(AXScrollPlan.didChange(beforeValues: [0: 0.0], afterValues: [0: 0.5],
+                                              beforeFrames: [0: header, 1: row], afterFrames: [0: header]), true)
+        XCTAssertNil(AXScrollPlan.didChange(beforeValues: [0: 0.0], afterValues: [0: 0.0],
+                                            beforeFrames: [0: header, 1: row], afterFrames: [0: header]))
+    }
 }
